@@ -437,10 +437,12 @@ class TestCountroomStreamFatalHalts:
             (401, b'{"error":"invalid api key","reason":"api_key"}', CountroomAuthError),
             (403, b'{"error":"forbidden","reason":"key_scope"}', CountroomScopeError),
             (429, b'{"error":"daily cap","reason":"daily_quota"}', CountroomQuotaError),
+            (429, bytearray(b'{"error":"daily cap","reason":"daily_quota"}'), CountroomQuotaError),
+            (429, bytearray(b'{"error":"too many subnets","reason":"key_ip_limit"}'), CountroomQuotaError),
         ],
     )
     async def test_handshake_fatal_http_errors_halt_without_reconnect(
-        self, status: int, body: bytes, exc_cls: type[Exception]
+        self, status: int, body: bytes | bytearray, exc_cls: type[Exception]
     ) -> None:
         resp = WsHttpResponse(status_code=status, reason_phrase="Error", headers={}, body=body)
         connector = FakeConnector([InvalidStatus(resp)])

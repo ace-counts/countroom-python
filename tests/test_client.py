@@ -403,18 +403,18 @@ ALL_27_ROUTE_CASES: list[tuple[str, tuple[Any, ...], dict[str, Any], str, dict[s
     (
         "get_funding_stats",
         (),
-        {"days": 30, "venue": "binance", "base": "BTC"},
+        {"window": "30d", "venue": "binance", "base": "BTC"},
         "/api/v1/funding/stats",
-        {"days": "30", "venue": "binance", "base": "BTC"},
+        {"window": "30d", "venue": "binance", "base": "BTC"},
     ),
     (
         "get_funding_history",
-        ("binance", "BTCUSDT"),
+        ("binance:perp:BTCUSDT",),
         {"from_ts": 1700000000, "to_ts": 1700086400},
         "/api/v1/funding/history",
-        {"venue": "binance", "symbol": "BTCUSDT", "from": "1700000000", "to": "1700086400"},
+        {"key": "binance:perp:BTCUSDT", "from": "1700000000", "to": "1700086400"},
     ),
-    ("get_borrow", (), {"asset": "ETH", "venue": "binance"}, "/api/v1/borrow", {"asset": "ETH", "venue": "binance"}),
+    ("get_borrow", ("ETH",), {"venue": "binance"}, "/api/v1/borrow", {"asset": "ETH", "venue": "binance"}),
     ("get_borrow_summary", (), {}, "/api/v1/borrow/summary", {}),
     # Books & Markets (6)
     (
@@ -446,9 +446,9 @@ ALL_27_ROUTE_CASES: list[tuple[str, tuple[Any, ...], dict[str, Any], str, dict[s
     ("get_networks_summary", (), {}, "/api/v1/networks/summary", {}),
     ("get_depegs", (), {}, "/api/v1/depegs", {}),
     ("get_sessions", (), {}, "/api/v1/sessions", {}),
-    ("get_index", ("binance", "BTCUSDT"), {}, "/api/v1/index", {"venue": "binance", "symbol": "BTCUSDT"}),
-    ("get_index_perps", ("BTC",), {}, "/api/v1/index/perps", {"base": "BTC"}),
-    ("get_dex", (), {"asset": "SOL"}, "/api/v1/dex", {"asset": "SOL"}),
+    ("get_index", ("BTC",), {}, "/api/v1/index", {"asset": "BTC"}),
+    ("get_index_perps", (), {}, "/api/v1/index/perps", {}),
+    ("get_dex", ("SOL",), {}, "/api/v1/dex", {"asset": "SOL"}),
     # History (2)
     (
         "get_spread_chart",
@@ -535,9 +535,96 @@ def test_required_base_validation_on_get_opportunities() -> None:
             client.get_opportunities("")
 
 
-def test_examples_compile_cleanly() -> None:
+def test_p5_contract_query_mappings_and_validation() -> None:
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return _json_response({"ok": True})
+
+    with CountroomClient(api_key="cr_live_test", transport=httpx.MockTransport(handler)) as client:
+        # get_funding_stats maps days -> window and defaults to 7d; rejects 90
+        client.get_funding_stats()
+        client.get_funding_stats(days=30)
+        with pytest.raises(ValueError):
+            client.get_funding_stats(days=90)
+        with pytest.raises(ValueError):
+            client.get_funding_stats(window="90d")
+
+        # get_funding_history composes venue + symbol into key=<venue>:perp:<symbol>
+        client.get_funding_history(venue="binance", symbol="BTCUSDT", from_ts=1700000000)
+        with pytest.raises(ValueError):
+            client.get_funding_history()
+
+        # get_legs supports ?keys= (1..20 keys) as well as ?base=
+        client.get_legs(keys=["binance:spot:BTCUSDT", "bybit:perp:BTCUSDT"])
+        with pytest.raises(ValueError):
+            client.get_legs()
+        with pytest.raises(ValueError):
+            client.get_legs(base="BTC", keys=["binance:spot:BTCUSDT"])
+        with pytest.raises(ValueError):
+            client.get_legs(keys=[f"binance:spot:C{i}USDT" for i in range(21)])
+
+        # get_borrow and get_dex require non-empty asset
+        with pytest.raises(ValueError):
+            client.get_borrow("")
+        with pytest.raises(ValueError):
+            client.get_dex("")
+
+    assert [dict(r.url.params) for r in captured] == [
+        {"window": "7d"},
+        {"window": "30d"},
+        {"key": "binance:perp:BTCUSDT", "from": "1700000000"},
+        {"keys": "binance:spot:BTCUSDT,bybit:perp:BTCUSDT"},
+    ]
+
+
+def test_examples_compile_cleanly_and_funding_delta_merges_without_clobbering() -> None:
+    import importlib.util
+
     examples_dir = pathlib.Path(__file__).resolve().parent.parent / "examples"
     files = sorted(examples_dir.glob("*.py"))
     assert len(files) == 4
     for path in files:
         py_compile.compile(str(path), doraise=True)
+
+    spec = importlib.util.spec_from_file_location("funding_carry_ex", examples_dir / "04_funding_carry_scanner.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    state: dict[str, dict[str, Any]] = {}
+    ver1 = mod._apply_funding_reply(
+        state,
+        {
+            "version": 10,
+            "rows": [
+                {"venue": "binance", "symbol": "BTCUSDT", "base": "BTC", "rate": 0.0001, "mark": "68000.50", "spotList": 0},
+                {"venue": "bybit", "symbol": "ETHUSDT", "base": "ETH", "rate": 0.0002, "mark": "3500.00", "spotList": 1},
+            ],
+        },
+    )
+    assert ver1 == 10
+    assert set(state.keys()) == {"binance:BTCUSDT", "bybit:ETHUSDT"}
+
+    ver2 = mod._apply_funding_reply(
+        state,
+        {
+            "version": 11,
+            "since": 10,
+            "rows": [
+                {"k": "binance:BTCUSDT", "set": {"rate": 0.0003}, "unset": ["mark"], "spotList": 2},
+            ],
+            "gone": ["bybit:ETHUSDT"],
+        },
+    )
+    assert ver2 == 11
+    assert set(state.keys()) == {"binance:BTCUSDT"}
+    # Existing fields (venue, symbol, base) preserved while set/unset/spotList applied cleanly.
+    assert state["binance:BTCUSDT"] == {
+        "venue": "binance",
+        "symbol": "BTCUSDT",
+        "base": "BTC",
+        "rate": 0.0003,
+        "spotList": 2,
+    }

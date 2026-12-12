@@ -307,6 +307,75 @@ def _require_non_empty(name: str, value: str) -> str:
     return cleaned
 
 
+_VALID_FUNDING_WINDOWS = frozenset({"1d", "3d", "7d", "14d", "30d"})
+_VALID_FUNDING_DAYS = {1: "1d", 3: "3d", 7: "7d", 14: "14d", 30: "30d"}
+_MAX_LEG_KEYS = 20
+
+
+def _resolve_funding_window(
+    window: str | int | None,
+    days: int | None,
+) -> str:
+    if window is not None:
+        if isinstance(window, int) and not isinstance(window, bool):
+            resolved = _VALID_FUNDING_DAYS.get(window)
+            if resolved is None:
+                raise ValueError(
+                    f"days/window must be one of 1, 3, 7, 14, 30 (got {window!r})"
+                )
+            return resolved
+        cleaned = str(window).strip().lower()
+        if cleaned not in _VALID_FUNDING_WINDOWS:
+            raise ValueError(
+                f"window must be one of '1d', '3d', '7d', '14d', '30d' (got {window!r})"
+            )
+        return cleaned
+    if days is not None:
+        if isinstance(days, bool) or days not in _VALID_FUNDING_DAYS:
+            raise ValueError(
+                f"days must be one of 1, 3, 7, 14, 30 (got {days!r})"
+            )
+        return _VALID_FUNDING_DAYS[days]
+    return "7d"
+
+
+def _resolve_funding_history_key(
+    key: str | None,
+    venue: str | None,
+    symbol: str | None,
+) -> str:
+    if key is not None:
+        return _require_non_empty("key", key)
+    if venue is not None and symbol is not None:
+        v = _require_non_empty("venue", venue)
+        s = _require_non_empty("symbol", symbol)
+        return f"{v}:perp:{s}"
+    raise ValueError(
+        "Provide 'key' (e.g. 'binance:perp:BTCUSDT') or both 'venue' and 'symbol'"
+    )
+
+
+def _resolve_legs_params(
+    base: str | None,
+    keys: str | Sequence[str] | None,
+) -> dict[str, str]:
+    if base is not None and keys is not None:
+        raise ValueError("Pass either 'base' or 'keys', not both")
+    if keys is not None:
+        joined = _join_csv(keys)
+        if not joined:
+            raise ValueError("'keys' must contain 1 to 20 instrument keys")
+        count = len(joined.split(","))
+        if count > _MAX_LEG_KEYS:
+            raise ValueError(
+                f"'keys' accepts at most {_MAX_LEG_KEYS} instrument keys (got {count})"
+            )
+        return {"keys": joined}
+    if base is not None:
+        return {"base": _require_non_empty("base", base)}
+    raise ValueError("Either 'base' or 'keys' must be provided")
+
+
 class CountroomClient(_BaseCountroomClient):
     """Synchronous REST client for the Countroom Market Data & Arbitrage API.
 
@@ -453,32 +522,43 @@ class CountroomClient(_BaseCountroomClient):
 
     def get_funding_stats(
         self,
-        days: int | None = 7,
+        window: str | int | None = None,
+        *,
+        days: int | None = None,
         venue: str | None = None,
         base: str | None = None,
     ) -> dict[str, Any]:
-        """GET `/api/v1/funding/stats` — historical funding mean, median & threshold hits (History 1/s)."""
+        """GET `/api/v1/funding/stats` — historical funding mean, median & threshold hits (History 1/s).
+
+        Accepts `window` (`"1d"`, `"3d"`, `"7d"`, `"14d"`, `"30d"`) or `days`
+        (`1`, `3`, `7`, `14`, `30`); defaults to `"7d"`.
+        """
+        resolved_window = _resolve_funding_window(window, days)
         return self._get(
             "/api/v1/funding/stats",
-            {"days": days, "venue": venue, "base": base},
+            {"window": resolved_window, "venue": venue, "base": base},
         )
 
     def get_funding_history(
         self,
-        venue: str,
-        symbol: str,
+        key: str | None = None,
         from_ts: int | None = None,
         to_ts: int | None = None,
+        *,
+        venue: str | None = None,
+        symbol: str | None = None,
     ) -> dict[str, Any]:
         """GET `/api/v1/funding/history` — settled perpetual funding payments (History 1/s).
 
+        Pass `key` (`"<venue>:perp:<symbol>"`, e.g. `"binance:perp:BTCUSDT"`)
+        or keyword arguments `venue` and `symbol` (composed into `<venue>:perp:<symbol>`).
         Note: `from_ts` and `to_ts` are Unix SECONDS (not milliseconds).
         """
+        resolved_key = _resolve_funding_history_key(key, venue, symbol)
         return self._get(
             "/api/v1/funding/history",
             {
-                "venue": _require_non_empty("venue", venue),
-                "symbol": _require_non_empty("symbol", symbol),
+                "key": resolved_key,
                 "from": from_ts,
                 "to": to_ts,
             },
@@ -486,11 +566,14 @@ class CountroomClient(_BaseCountroomClient):
 
     def get_borrow(
         self,
-        asset: str | None = None,
+        asset: str,
         venue: str | None = None,
     ) -> dict[str, Any]:
         """GET `/api/v1/borrow` — live spot-margin hourly borrow rates & pool availability."""
-        return self._get("/api/v1/borrow", {"asset": asset, "venue": venue})
+        return self._get(
+            "/api/v1/borrow",
+            {"asset": _require_non_empty("asset", asset), "venue": venue},
+        )
 
     def get_borrow_summary(self) -> dict[str, Any]:
         """GET `/api/v1/borrow/summary` — compact per-venue borrow catalog summary."""
@@ -522,9 +605,14 @@ class CountroomClient(_BaseCountroomClient):
             },
         )
 
-    def get_legs(self, base: str) -> dict[str, Any]:
-        """GET `/api/v1/legs` — every listed instrument leg for a canonical base ticker."""
-        return self._get("/api/v1/legs", {"base": _require_non_empty("base", base)})
+    def get_legs(
+        self,
+        base: str | None = None,
+        *,
+        keys: str | Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """GET `/api/v1/legs` — raw engine LegQuote state for 1–20 `keys` or one canonical `base`."""
+        return self._get("/api/v1/legs", _resolve_legs_params(base, keys))
 
     def get_instrument(self, key: str) -> dict[str, Any]:
         """GET `/api/v1/instrument` — full instrument metadata for one `venue:market:symbol` key."""
@@ -578,26 +666,23 @@ class CountroomClient(_BaseCountroomClient):
         """GET `/api/v1/sessions` — underlying market session status for stock/ETF/FX/commodity perps & CFDs."""
         return self._get("/api/v1/sessions")
 
-    def get_index(self, venue: str, symbol: str) -> dict[str, Any]:
-        """GET `/api/v1/index` — perpetual index price constituent exchanges and weights."""
+    def get_index(self, asset: str) -> dict[str, Any]:
+        """GET `/api/v1/index` — perpetual index price constituent exchanges and weights for an asset."""
         return self._get(
             "/api/v1/index",
-            {
-                "venue": _require_non_empty("venue", venue),
-                "symbol": _require_non_empty("symbol", symbol),
-            },
+            {"asset": _require_non_empty("asset", asset)},
         )
 
-    def get_index_perps(self, base: str) -> dict[str, Any]:
-        """GET `/api/v1/index/perps` — all perpetuals with tracked index compositions for a base ticker."""
+    def get_index_perps(self, base: str | None = None) -> dict[str, Any]:
+        """GET `/api/v1/index/perps` — all perpetuals with tracked index compositions across venues."""
         return self._get(
             "/api/v1/index/perps",
-            {"base": _require_non_empty("base", base)},
+            {"base": base} if base is not None else None,
         )
 
-    def get_dex(self, asset: str | None = None) -> dict[str, Any]:
-        """GET `/api/v1/dex` — DEX aggregator / pool token quotes and liquidity."""
-        return self._get("/api/v1/dex", {"asset": asset})
+    def get_dex(self, asset: str) -> dict[str, Any]:
+        """GET `/api/v1/dex` — DEX aggregator / pool token quotes and liquidity for an asset."""
+        return self._get("/api/v1/dex", {"asset": _require_non_empty("asset", asset)})
 
     # ── History ───────────────────────────────────────────────────────────────
 
@@ -788,32 +873,43 @@ class AsyncCountroomClient(_BaseCountroomClient):
 
     async def get_funding_stats(
         self,
-        days: int | None = 7,
+        window: str | int | None = None,
+        *,
+        days: int | None = None,
         venue: str | None = None,
         base: str | None = None,
     ) -> dict[str, Any]:
-        """GET `/api/v1/funding/stats` — historical funding mean, median & threshold hits (History 1/s)."""
+        """GET `/api/v1/funding/stats` — historical funding mean, median & threshold hits (History 1/s).
+
+        Accepts `window` (`"1d"`, `"3d"`, `"7d"`, `"14d"`, `"30d"`) or `days`
+        (`1`, `3`, `7`, `14`, `30`); defaults to `"7d"`.
+        """
+        resolved_window = _resolve_funding_window(window, days)
         return await self._get(
             "/api/v1/funding/stats",
-            {"days": days, "venue": venue, "base": base},
+            {"window": resolved_window, "venue": venue, "base": base},
         )
 
     async def get_funding_history(
         self,
-        venue: str,
-        symbol: str,
+        key: str | None = None,
         from_ts: int | None = None,
         to_ts: int | None = None,
+        *,
+        venue: str | None = None,
+        symbol: str | None = None,
     ) -> dict[str, Any]:
         """GET `/api/v1/funding/history` — settled perpetual funding payments (History 1/s).
 
+        Pass `key` (`"<venue>:perp:<symbol>"`, e.g. `"binance:perp:BTCUSDT"`)
+        or keyword arguments `venue` and `symbol` (composed into `<venue>:perp:<symbol>`).
         Note: `from_ts` and `to_ts` are Unix SECONDS (not milliseconds).
         """
+        resolved_key = _resolve_funding_history_key(key, venue, symbol)
         return await self._get(
             "/api/v1/funding/history",
             {
-                "venue": _require_non_empty("venue", venue),
-                "symbol": _require_non_empty("symbol", symbol),
+                "key": resolved_key,
                 "from": from_ts,
                 "to": to_ts,
             },
@@ -821,11 +917,14 @@ class AsyncCountroomClient(_BaseCountroomClient):
 
     async def get_borrow(
         self,
-        asset: str | None = None,
+        asset: str,
         venue: str | None = None,
     ) -> dict[str, Any]:
         """GET `/api/v1/borrow` — live spot-margin hourly borrow rates & pool availability."""
-        return await self._get("/api/v1/borrow", {"asset": asset, "venue": venue})
+        return await self._get(
+            "/api/v1/borrow",
+            {"asset": _require_non_empty("asset", asset), "venue": venue},
+        )
 
     async def get_borrow_summary(self) -> dict[str, Any]:
         """GET `/api/v1/borrow/summary` — compact per-venue borrow catalog summary."""
@@ -857,9 +956,14 @@ class AsyncCountroomClient(_BaseCountroomClient):
             },
         )
 
-    async def get_legs(self, base: str) -> dict[str, Any]:
-        """GET `/api/v1/legs` — every listed instrument leg for a canonical base ticker."""
-        return await self._get("/api/v1/legs", {"base": _require_non_empty("base", base)})
+    async def get_legs(
+        self,
+        base: str | None = None,
+        *,
+        keys: str | Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """GET `/api/v1/legs` — raw engine LegQuote state for 1–20 `keys` or one canonical `base`."""
+        return await self._get("/api/v1/legs", _resolve_legs_params(base, keys))
 
     async def get_instrument(self, key: str) -> dict[str, Any]:
         """GET `/api/v1/instrument` — full instrument metadata for one `venue:market:symbol` key."""
@@ -916,26 +1020,26 @@ class AsyncCountroomClient(_BaseCountroomClient):
         """GET `/api/v1/sessions` — underlying market session status for stock/ETF/FX/commodity perps & CFDs."""
         return await self._get("/api/v1/sessions")
 
-    async def get_index(self, venue: str, symbol: str) -> dict[str, Any]:
-        """GET `/api/v1/index` — perpetual index price constituent exchanges and weights."""
+    async def get_index(self, asset: str) -> dict[str, Any]:
+        """GET `/api/v1/index` — perpetual index price constituent exchanges and weights for an asset."""
         return await self._get(
             "/api/v1/index",
-            {
-                "venue": _require_non_empty("venue", venue),
-                "symbol": _require_non_empty("symbol", symbol),
-            },
+            {"asset": _require_non_empty("asset", asset)},
         )
 
-    async def get_index_perps(self, base: str) -> dict[str, Any]:
-        """GET `/api/v1/index/perps` — all perpetuals with tracked index compositions for a base ticker."""
+    async def get_index_perps(self, base: str | None = None) -> dict[str, Any]:
+        """GET `/api/v1/index/perps` — all perpetuals with tracked index compositions across venues."""
         return await self._get(
             "/api/v1/index/perps",
-            {"base": _require_non_empty("base", base)},
+            {"base": base} if base is not None else None,
         )
 
-    async def get_dex(self, asset: str | None = None) -> dict[str, Any]:
-        """GET `/api/v1/dex` — DEX aggregator / pool token quotes and liquidity."""
-        return await self._get("/api/v1/dex", {"asset": asset})
+    async def get_dex(self, asset: str) -> dict[str, Any]:
+        """GET `/api/v1/dex` — DEX aggregator / pool token quotes and liquidity for an asset."""
+        return await self._get(
+            "/api/v1/dex",
+            {"asset": _require_non_empty("asset", asset)},
+        )
 
     # ── History ───────────────────────────────────────────────────────────────
 

@@ -1,20 +1,40 @@
 # Countroom Python SDK (`countroom`)
 
-Official Python SDK for the **[Countroom Market Data & Arbitrage API](https://countroom.org/api)** — a read-only cross-venue discovery and screening feed covering **55+ CEX, DEX, and RWA venues** (spot, perpetuals, margin borrow, transfer networks, L2 order books, funding rates, and live spreads).
+[![CI](https://github.com/ace-counts/countroom-python/actions/workflows/ci.yml/badge.svg)](https://github.com/ace-counts/countroom-python/actions/workflows/ci.yml)
+[![PyPI version](https://img.shields.io/pypi/v/countroom.svg)](https://pypi.org/project/countroom/)
+[![Python versions](https://img.shields.io/pypi/pyversions/countroom.svg)](https://pypi.org/project/countroom/)
+[![PyPI downloads](https://img.shields.io/pypi/dm/countroom.svg)](https://pypi.org/project/countroom/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+Official Python SDK for the **[Countroom Market Data & Arbitrage API](https://countroom.org/api)** — a read-only cross-venue discovery and screening feed covering **59 CEX, DEX, and RWA venues** (spot, perpetuals, margin borrow, transfer networks, L2 order books, normalized funding rates, and live spreads).
 
 - **Sync & Async REST** (`CountroomClient`, `AsyncCountroomClient`) covering all 27 allowlisted REST routes.
-- **Stateful WebSocket v2** (`CountroomStream` for `wss://countroom.org/api/v2/ws`) with view clamping, pre-ack frame discarding, strict `seq == last_seq + 1` continuity, jittered reconnect, and immediate halt on fatal close codes (`4001`, `4009`).
+- **Stateful WebSocket v2** (`CountroomStream` for `wss://countroom.org/api/v2/ws`) with view clamping, pre-ack frame discarding, strict `seq == last_seq + 1` continuity, jittered reconnect, and immediate halt on fatal close codes (`4001`, `4009`) or terminal HTTP `429` quota refusals.
 - **Quota-aware by default**: built-in in-memory `ETag` / `If-None-Match` (`304 Not Modified`) caching, bounded `Retry-After` retries exclusively on `key_rate` / `key_history_rate`, and immediate `CountroomQuotaError` on `daily_quota` or `key_ip_limit`.
 - **Financial data safety**: exact `Decimal` parsing (`parse_decimal` never coerces `None` or `""` to `0`) and built-in opportunity hygiene (`BLOCKING_FLAGS`, `is_clean_opportunity`).
 - **Read-only by design**: no trading endpoints and no exchange API keys accepted. Pair with direct exchange WebSockets for execution.
 
-> Machine-readable API spec: [`https://countroom.org/llms-api.txt`](https://countroom.org/llms-api.txt) · OpenAPI 3.1: [`https://countroom.org/openapi.json`](https://countroom.org/openapi.json)
+> Machine-readable API spec: [`https://countroom.org/llms-api.txt`](https://countroom.org/llms-api.txt) · OpenAPI 3.1: [`https://countroom.org/openapi.json`](https://countroom.org/openapi.json) · Hosted MCP: [`https://countroom.org/mcp`](https://countroom.org/mcp)
 
 ---
 
 ## Installation
 
 Requires **Python 3.10+**.
+
+### From GitHub (available now, before PyPI publish)
+
+```bash
+pip install "git+https://github.com/ace-counts/countroom-python.git"
+```
+
+Or pin an exact commit / release tag for reproducible builds:
+
+```bash
+pip install "git+https://github.com/ace-counts/countroom-python.git@d6e70b8a7ce9bb52d51e7a4cfc0f48ad7c9e9bac"
+```
+
+### From PyPI (once `0.1.0` is published)
 
 ```bash
 pip install countroom
@@ -47,7 +67,7 @@ with CountroomClient() as client:
 
 ## API Access & Authentication
 
-Full access to all 27 REST routes and the live `/api/v2/ws` stream is **$100/mo** at **[https://countroom.org/api](https://countroom.org/api)**.
+Full access to all 27 REST routes, the live `/api/v2/ws` stream, and Hosted Remote MCP (`https://countroom.org/mcp`) is **$100/mo** at **[https://countroom.org/api](https://countroom.org/api)**.
 
 Set your read-only `cr_live_...` key in the environment (never pass keys in URL query parameters — the server rejects query keys with `400 key_in_query`):
 
@@ -107,7 +127,7 @@ asyncio.run(main())
 2. Sends a `view` frame immediately (automatically clamping `limit <= 500`, `bases <= 20`, `keep <= 20`, `prefetch <= 20`).
 3. Discards all frames received before the matching `{"type": "ack", "id": ...}`.
 4. Applies `snapshot` (replaces local `rows` dict and sets `last_seq`), `delta` (enforces `seq == last_seq + 1`, applies `upsert`, deletes `remove` and `leave`), and `fill` frames.
-5. Reconnects with jittered exponential backoff on network drops or sequence gaps, and **halts immediately** raising `CountroomStreamFatalError` on close code `4001` (revoked/expired/daily quota) or `4009` (evicted by a 3rd socket).
+5. Reconnects with jittered exponential backoff on network drops or sequence gaps, and **halts immediately** raising `CountroomStreamFatalError` on close code `4001` (revoked/expired/daily quota) or `4009` (evicted by a 3rd socket), and `CountroomQuotaError` on terminal HTTP `429` handshake refusals (`daily_quota`, `key_ip_limit`).
 
 ```python
 import asyncio
@@ -155,10 +175,10 @@ asyncio.run(run())
 
 Always respect these invariants when building on Countroom data:
 
-1. **Exact decimal strings — never `float64`**: `Leg.price`, `Leg.qty`, `Leg.closePrice`, `Leg.mark`, `Leg.borrowHourlyRate`, `Leg.borrowPool`, `Depth.bids/asks` levels, and withdraw/borrow rates are exact venue decimal strings. Parse them with `parse_decimal()`.
+1. **Exact decimal strings — never `float64`**: `Leg.price`, `Leg.qty`, `Leg.closePrice`, `Leg.mark`, `Leg.borrowHourlyRate`, `Leg.borrowPool`, `Leg.maxOrderQty`, `Leg.maxPositionNotional`, `Leg.priceFloor`, `Leg.priceCeiling`, `Depth.bids/asks` levels, and withdraw/borrow rates are exact venue decimal strings. Parse them with `parse_decimal()`.
 2. **Strict `null` provenance — never coerce to `0`**: Unknown fees, exit spreads, depth fills, funding, or volume are `None` (or `""` for absent `closePrice`). `parse_decimal(None)` and `parse_decimal("")` return `None`, never `Decimal("0")`.
 3. **Safety flags & coin identity**: Always filter with `is_clean_opportunity(row)`, which rejects any row containing a flag in `BLOCKING_FLAGS` (`stale`, `transfer_blocked`, `coin_mismatch`, `index_gap`, `verify_asset`, `persistent_gap`, `underlying_closed`, `rfq`) or where `identity.verdict == "different"`.
-4. **Timestamp units**: Most timestamps (`ts`, `openedAt`, `updatedAt`, `recvTs`, `nextFunding`) are **Unix milliseconds**. Exception: `from_ts` and `to_ts` on `get_spread_chart()` and `get_funding_history()`, plus chart `t` arrays, are **Unix seconds**.
+4. **Timestamp units**: Most timestamps (`ts`, `openedAt`, `updatedAt`, `recvTs`, `nextFunding`, `delistAt`) are **Unix milliseconds**. Exception: `from_ts` and `to_ts` on `get_spread_chart()` and `get_funding_history()`, plus chart `t` arrays, are **Unix seconds**.
 5. **Field placement details**:
    - `borrowHourlyRate` and `borrowPool` live on `opportunity["sell"]` (`Leg`), not at the root of `Opportunity`.
    - `Depth` objects from `get_books()` carry `recvTs` (ms) and optional `ts` (ms) — there is no `updatedAt` field.
@@ -180,13 +200,13 @@ All methods are available on both `CountroomClient` and `AsyncCountroomClient`.
 | **Spreads** | `get_opportunity(buy, sell)` | `GET /api/v1/opportunity` |
 | **Spreads** | `get_opportunities(base)` | `GET /api/v1/opportunities?base=` *(ETag)* |
 | **Funding & Borrow** | `get_funding(base=, spot=, since=)` | `GET /api/v1/funding` *(ETag)* |
-| **Funding & Borrow** | `get_funding_stats(days=7, venue=, base=)` | `GET /api/v1/funding/stats` *(History 1/s)* |
-| **Funding & Borrow** | `get_funding_history(venue, symbol, from_ts=, to_ts=)` | `GET /api/v1/funding/history` *(History 1/s, Unix s)* |
-| **Funding & Borrow** | `get_borrow(asset=, venue=)` | `GET /api/v1/borrow` |
+| **Funding & Borrow** | `get_funding_stats(window="7d", *, days=, venue=, base=)` | `GET /api/v1/funding/stats` *(History 1/s; `1d`–`30d`)* |
+| **Funding & Borrow** | `get_funding_history(key, from_ts=, to_ts=, *, venue=, symbol=)` | `GET /api/v1/funding/history` *(History 1/s, Unix s)* |
+| **Funding & Borrow** | `get_borrow(asset, venue=)` | `GET /api/v1/borrow` |
 | **Funding & Borrow** | `get_borrow_summary()` | `GET /api/v1/borrow/summary` |
 | **Books & Markets** | `get_books(buy, sell)` | `GET /api/v1/books` |
 | **Books & Markets** | `get_quotes(bases=, all_markets=False)` | `GET /api/v1/quotes` *(ETag)* |
-| **Books & Markets** | `get_legs(base)` | `GET /api/v1/legs` |
+| **Books & Markets** | `get_legs(base=, *, keys=)` | `GET /api/v1/legs` *(`?base=` or 1–20 `?keys=`)* |
 | **Books & Markets** | `get_instrument(key)` | `GET /api/v1/instrument` |
 | **Books & Markets** | `search_instruments(q, venue=, market=, limit=)` | `GET /api/v1/instruments/search` |
 | **Books & Markets** | `get_assets(base=)` | `GET /api/v1/assets` *(ETag)* |
@@ -194,9 +214,9 @@ All methods are available on both `CountroomClient` and `AsyncCountroomClient`.
 | **Networks & Risk** | `get_networks_summary()` | `GET /api/v1/networks/summary` |
 | **Networks & Risk** | `get_depegs(kind=, place=, asset=)` | `GET /api/v1/depegs` |
 | **Networks & Risk** | `get_sessions()` | `GET /api/v1/sessions` |
-| **Networks & Risk** | `get_index(venue, symbol)` | `GET /api/v1/index` |
-| **Networks & Risk** | `get_index_perps(base)` | `GET /api/v1/index/perps` |
-| **Networks & Risk** | `get_dex(asset=)` | `GET /api/v1/dex` |
+| **Networks & Risk** | `get_index(asset)` | `GET /api/v1/index` |
+| **Networks & Risk** | `get_index_perps()` | `GET /api/v1/index/perps` |
+| **Networks & Risk** | `get_dex(asset)` | `GET /api/v1/dex` |
 | **History** | `get_spread_chart(buy, sell, from_ts=, to_ts=, step=)` | `GET /api/v1/chart/spread` *(History 1/s, Unix s)* |
 | **History** | `get_asset_chart(base, window="7d")` | `GET /api/v1/chart/asset` *(History 1/s)* |
 
@@ -232,6 +252,8 @@ pytest
 ## Links
 
 - API Access & Pricing: https://countroom.org/api
+- Hosted Remote MCP Server: https://countroom.org/mcp
+- Open-source stdio MCP Server (`@countroom/mcp-server`): https://github.com/ace-counts/countroom-mcp
 - OpenAPI 3.1 Specification: https://countroom.org/openapi.json
 - LLM / Agent Integration Guide: https://countroom.org/llms-api.txt
 - Source Repository: https://github.com/ace-counts/countroom-python

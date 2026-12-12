@@ -1,0 +1,187 @@
+name: Release to PyPI
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      verify_only:
+        description: "Skip publish and only run post-release PyPI availability verification"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and Validate Distributions
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify package version matches git tag
+        id: meta
+        shell: bash
+        run: |
+          VERSION=$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")
+          INIT_VERSION=$(python -c "import sys; sys.path.insert(0, 'src'); import countroom; print(countroom.__version__)")
+          echo "pyproject version: $VERSION"
+          echo "countroom.__version__: $INIT_VERSION"
+          if [ "$VERSION" != "$INIT_VERSION" ]; then
+            echo "Version mismatch between pyproject.toml and countroom/__init__.py" >&2
+            exit 1
+          fi
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            EXPECTED="v${VERSION}"
+            if [ "${GITHUB_REF_NAME}" != "$EXPECTED" ]; then
+              echo "Tag ${GITHUB_REF_NAME} does not match expected ${EXPECTED}" >&2
+              exit 1
+            fi
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Install build and test tools
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]" build twine
+
+      - name: Run full test suite
+        run: pytest -v
+
+      - name: Build sdist and wheel
+        run: |
+          rm -rf dist build
+          python -m build
+
+      - name: Validate distributions with twine
+        run: python -m twine check --strict dist/*
+
+      - name: Verify wheel install in clean venv
+        run: |
+          python -m venv /tmp/clean-wheel-venv
+          /tmp/clean-wheel-venv/bin/python -m pip install --upgrade pip
+          /tmp/clean-wheel-venv/bin/python -m pip install dist/*.whl
+          /tmp/clean-wheel-venv/bin/python -c "import countroom; assert countroom.__version__ == '${{ steps.meta.outputs.version }}'"
+
+      - name: Upload distribution artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+
+  publish-pypi:
+    name: Publish to PyPI (OIDC Trusted Publisher)
+    needs: build
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/countroom
+    permissions:
+      id-token: write
+    steps:
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+
+      - name: Publish to PyPI via OIDC Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@release/v1
+
+  verify-pypi:
+    name: Verify PyPI Availability & Clean Install
+    needs: [build, publish-pypi]
+    if: ${{ always() && needs.build.result == 'success' && (needs.publish-pypi.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.verify_only)) }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Wait for PyPI package version to propagate
+        env:
+          TARGET_VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          python - <<'PY'
+          import json, os, sys, time, urllib.request, urllib.error
+
+          version = os.environ["TARGET_VERSION"]
+          url = f"https://pypi.org/pypi/countroom/{version}/json"
+          for attempt in range(1, 25):
+              try:
+                  with urllib.request.urlopen(url, timeout=10) as resp:
+                      if resp.status == 200:
+                          data = json.loads(resp.read().decode("utf-8"))
+                          print(f"PyPI confirmed countroom=={data['info']['version']} on attempt {attempt}")
+                          sys.exit(0)
+              except urllib.error.HTTPError as exc:
+                  print(f"Attempt {attempt}/24: HTTP {exc.code} waiting for {url}")
+              except Exception as exc:
+                  print(f"Attempt {attempt}/24: {exc}")
+              time.sleep(10)
+          print(f"Timed out waiting for countroom=={version} on PyPI", file=sys.stderr)
+          sys.exit(1)
+          PY
+
+      - name: Install countroom from PyPI in clean venv and verify public methods
+        env:
+          TARGET_VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          python -m venv /tmp/pypi-verify-venv
+          /tmp/pypi-verify-venv/bin/python -m pip install --upgrade pip
+          /tmp/pypi-verify-venv/bin/python -m pip install --no-cache-dir "countroom==${TARGET_VERSION}"
+          /tmp/pypi-verify-venv/bin/python - <<'PY'
+          import os, pathlib, countroom
+          from countroom import CountroomClient, parse_decimal
+
+          expected = os.environ["TARGET_VERSION"]
+          assert countroom.__version__ == expected, (countroom.__version__, expected)
+          assert (pathlib.Path(countroom.__file__).resolve().parent / "py.typed").is_file()
+
+          with CountroomClient(api_key="") as client:
+              status = client.get_status()
+              venues = client.get_venues()
+              preview = client.get_preview()
+              assert status["state"] in ("live", "delayed", "down")
+              assert venues["count"] >= 50
+              assert isinstance(preview["rows"], list)
+              assert parse_decimal(None) is None
+              print(
+                  f"Verified countroom=={countroom.__version__}: "
+                  f"state={status['state']} liveFeeds={status['liveFeeds']} "
+                  f"venues={venues['count']} preview_rows={len(preview['rows'])}"
+              )
+          PY
+
+  github-release:
+    name: Create GitHub Release
+    needs: [build, publish-pypi, verify-pypi]
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            --title "countroom ${GITHUB_REF_NAME}" \
+            --generate-notes

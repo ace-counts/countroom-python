@@ -87,8 +87,8 @@ def _map_handshake_error(exc: InvalidStatus) -> CountroomError | None:
         return None
 
     raw_body = getattr(response, "body", b"")
-    if isinstance(raw_body, bytes):
-        text = raw_body.decode("utf-8", errors="replace").strip()
+    if isinstance(raw_body, (bytes, bytearray, memoryview)):
+        text = bytes(raw_body).decode("utf-8", errors="replace").strip()
     else:
         text = str(raw_body or "").strip()
 
