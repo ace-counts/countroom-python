@@ -22,22 +22,16 @@ Official Python SDK for the **[Countroom Market Data & Arbitrage API](https://co
 
 Requires **Python 3.10+**.
 
-### From GitHub (available now, before PyPI publish)
-
-```bash
-pip install "git+https://github.com/ace-counts/countroom-python.git"
-```
-
-Or pin an exact commit / release tag for reproducible builds:
-
-```bash
-pip install "git+https://github.com/ace-counts/countroom-python.git@d6e70b8a7ce9bb52d51e7a4cfc0f48ad7c9e9bac"
-```
-
-### From PyPI (once `0.1.0` is published)
+### From PyPI (recommended)
 
 ```bash
 pip install countroom
+```
+
+### From GitHub (latest source / pinned release tag)
+
+```bash
+pip install "git+https://github.com/ace-counts/countroom-python.git@v0.1.0"
 ```
 
 ---
@@ -67,7 +61,7 @@ with CountroomClient() as client:
 
 ## API Access & Authentication
 
-Full access to all 27 REST routes, the live `/api/v2/ws` stream, and Hosted Remote MCP (`https://countroom.org/mcp`) is **$100/mo** at **[https://countroom.org/api](https://countroom.org/api)**.
+Full access to all 27 REST routes, the live `/api/v2/ws` stream, and Hosted Remote MCP (`https://countroom.org/mcp`, with automatic OAuth 2.1 + PKCE browser login or manual `Bearer cr_live_...`) is **$100/mo** at **[https://countroom.org/api](https://countroom.org/api)**.
 
 Set your read-only `cr_live_...` key in the environment (never pass keys in URL query parameters — the server rejects query keys with `400 key_in_query`):
 
