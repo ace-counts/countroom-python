@@ -31,7 +31,7 @@ pip install countroom
 ### From GitHub (latest source / pinned release tag)
 
 ```bash
-pip install "git+https://github.com/ace-counts/countroom-python.git@v0.1.0"
+pip install "git+https://github.com/ace-counts/countroom-python.git@v0.1.1"
 ```
 
 ---
@@ -137,7 +137,7 @@ async def run() -> None:
         limit=500,
         group=False,
         filters={
-            "kinds": ["spot-spot", "spot-perp", "perp-spot", "perp-perp", "spot-margin", "perp-margin"],
+            "kinds": ["spot-spot", "spot-perp", "perp-spot", "perp-perp", "spot-margin", "perp-margin", "cfd"],
             "assetClasses": ["crypto"],
             "minEntryPct": 0.3,
             "minTopUsd": 100,

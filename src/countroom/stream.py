@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 import copy
 from dataclasses import dataclass
 import json
@@ -27,6 +27,31 @@ MAX_VIEW_LIMIT = 500
 MAX_VIEW_LIST_ITEMS = 20
 MAX_VIEW_FRAME_BYTES = 256 * 1024
 FATAL_CLOSE_CODES: frozenset[int] = frozenset({4001, 4009})
+_PREFETCH_TYPE_ERROR = (
+    "prefetch must be a sequence of asset ticker strings (e.g. ['BTC', 'ETH']), not int or str"
+)
+
+
+def _clamp_prefetch(prefetch: Sequence[str] | None) -> list[str] | None:
+    """Validate, uppercase, trim, and clamp `prefetch` asset tickers to <= 20 items."""
+    if prefetch is None:
+        return None
+    if isinstance(prefetch, (int, float, bool)) or isinstance(
+        prefetch, (str, bytes, bytearray, Mapping)
+    ):
+        raise TypeError(_PREFETCH_TYPE_ERROR)
+    if not isinstance(prefetch, Iterable):
+        raise TypeError(_PREFETCH_TYPE_ERROR)
+    items: list[str] = []
+    for item in prefetch:
+        if isinstance(item, (int, float, bool)) or not isinstance(item, str):
+            raise TypeError(_PREFETCH_TYPE_ERROR)
+        cleaned = item.strip().upper()
+        if cleaned:
+            items.append(cleaned)
+    if not items:
+        return None
+    return items[:MAX_VIEW_LIST_ITEMS]
 
 
 class _SequenceGapError(Exception):
@@ -146,7 +171,7 @@ class CountroomStream:
         group: bool | None = None,
         bases: Sequence[str] | None = None,
         keep: Sequence[str] | None = None,
-        prefetch: int | Sequence[str] | None = None,
+        prefetch: Sequence[str] | None = None,
         view: dict[str, Any] | None = None,
         reconnect: bool = True,
         backoff_initial: float = 0.5,
@@ -176,15 +201,20 @@ class CountroomStream:
         self._api_key = resolved_key
         self._url = url
         self._base_view: dict[str, Any] = copy.deepcopy(view) if view else {}
+        if "prefetch" in self._base_view:
+            base_pf = _clamp_prefetch(self._base_view.get("prefetch"))
+            if base_pf is not None:
+                self._base_view["prefetch"] = base_pf
+            else:
+                self._base_view.pop("prefetch", None)
         self._filters = copy.deepcopy(filters) if filters is not None else None
         self._sort = copy.deepcopy(sort) if sort is not None else None
         self._limit = limit
         self._group = group
         self._bases = list(bases) if bases is not None else None
         self._keep = list(keep) if keep is not None else None
-        self._prefetch = (
-            list(prefetch) if isinstance(prefetch, Sequence) and not isinstance(prefetch, str) else prefetch
-        )
+        self._prefetch_set = prefetch is not None
+        self._prefetch = _clamp_prefetch(prefetch)
 
         self._reconnect = reconnect
         self._backoff_initial = max(0.0, backoff_initial)
@@ -250,20 +280,25 @@ class CountroomStream:
             frame["bases"] = list(self._bases)
         if self._keep is not None:
             frame["keep"] = list(self._keep)
-        if self._prefetch is not None:
-            frame["prefetch"] = copy.deepcopy(self._prefetch)
 
         # Enforce server-side API-key clamps client-side as well.
         if isinstance(frame.get("bases"), list):
-            frame["bases"] = frame["bases"][:MAX_VIEW_LIST_ITEMS]
+            frame["bases"] = [
+                str(b).strip().upper() for b in frame["bases"] if str(b).strip()
+            ][:MAX_VIEW_LIST_ITEMS]
         if isinstance(frame.get("keep"), list):
             frame["keep"] = frame["keep"][:MAX_VIEW_LIST_ITEMS]
-        if isinstance(frame.get("prefetch"), list):
-            frame["prefetch"] = frame["prefetch"][:MAX_VIEW_LIST_ITEMS]
-        elif isinstance(frame.get("prefetch"), int) and not isinstance(
-            frame.get("prefetch"), bool
-        ):
-            frame["prefetch"] = max(0, min(frame["prefetch"], MAX_VIEW_LIST_ITEMS))
+        if self._prefetch_set:
+            if self._prefetch is not None:
+                frame["prefetch"] = list(self._prefetch)
+            else:
+                frame.pop("prefetch", None)
+        elif "prefetch" in frame:
+            clamped_pf = _clamp_prefetch(frame.get("prefetch"))
+            if clamped_pf is not None:
+                frame["prefetch"] = clamped_pf
+            else:
+                frame.pop("prefetch", None)
 
         encoded = json.dumps(frame, separators=(",", ":")).encode("utf-8")
         if len(encoded) > MAX_VIEW_FRAME_BYTES:
@@ -288,7 +323,7 @@ class CountroomStream:
         group: bool | None = None,
         bases: Sequence[str] | None = None,
         keep: Sequence[str] | None = None,
-        prefetch: int | Sequence[str] | None = None,
+        prefetch: Sequence[str] | None = None,
     ) -> int:
         """Send an updated `view` frame on the active connection and discard pre-ack frames."""
         if filters is not None:
@@ -304,11 +339,8 @@ class CountroomStream:
         if keep is not None:
             self._keep = list(keep)
         if prefetch is not None:
-            self._prefetch = (
-                list(prefetch)
-                if isinstance(prefetch, Sequence) and not isinstance(prefetch, str)
-                else prefetch
-            )
+            self._prefetch = _clamp_prefetch(prefetch)
+            self._prefetch_set = True
 
         view_id = self._next_view_id()
         frame = self._build_view_frame(view_id)

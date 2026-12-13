@@ -33,6 +33,7 @@ async def main() -> None:
                 "perp-perp",
                 "spot-margin",
                 "perp-margin",
+                "cfd",
             ],
             "assetClasses": ["crypto"],
             "minEntryPct": 0.3,

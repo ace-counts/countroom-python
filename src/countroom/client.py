@@ -12,7 +12,7 @@ import math
 import os
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 import httpx
 
@@ -28,10 +28,20 @@ DEFAULT_BASE_URL = "https://countroom.org"
 DEFAULT_TIMEOUT = 15.0
 DEFAULT_MAX_RETRIES = 3
 DEFAULT_ETAG_CACHE_SIZE = 256
-SDK_USER_AGENT = "countroom-python/0.1.0"
+SDK_USER_AGENT = "countroom-python/0.1.1"
 
 _RETRYABLE_429_REASONS = frozenset({"key_rate", "key_history_rate"})
 _QUOTA_429_REASONS = frozenset({"daily_quota", "key_ip_limit"})
+
+OpportunityKind = Literal[
+    "spot-spot",
+    "spot-perp",
+    "perp-spot",
+    "perp-perp",
+    "spot-margin",
+    "perp-margin",
+    "cfd",
+]
 
 _CacheKey = tuple[str, tuple[tuple[str, str], ...]]
 
@@ -59,6 +69,48 @@ def _join_csv(value: str | Sequence[str] | None) -> str | None:
         cleaned = value.strip()
         return cleaned or None
     items = [str(item).strip() for item in value if str(item).strip()]
+    return ",".join(items) if items else None
+
+
+def _opt_str(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    return cleaned or None
+
+
+def _opt_upper(value: str | None) -> str | None:
+    cleaned = _opt_str(value)
+    return cleaned.upper() if cleaned is not None else None
+
+
+def _opt_lower(value: str | None) -> str | None:
+    cleaned = _opt_str(value)
+    return cleaned.lower() if cleaned is not None else None
+
+
+def _opt_rows_market(value: str | None) -> str | None:
+    cleaned = _opt_str(value)
+    if cleaned is None:
+        return None
+    parts = cleaned.split(":", 2)
+    if len(parts) == 3:
+        return f"{parts[0].strip().lower()}:{parts[1].strip().lower()}:{parts[2].strip()}"
+    return cleaned.lower()
+
+
+def _join_upper_csv(value: str | Sequence[str] | None) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        items = [part.strip().upper() for part in value.split(",") if part.strip()]
+    else:
+        items = [
+            part.strip().upper()
+            for item in value
+            for part in str(item).split(",")
+            if part.strip()
+        ]
     return ",".join(items) if items else None
 
 
@@ -347,7 +399,7 @@ def _resolve_funding_history_key(
     if key is not None:
         return _require_non_empty("key", key)
     if venue is not None and symbol is not None:
-        v = _require_non_empty("venue", venue)
+        v = _require_non_empty("venue", venue).lower()
         s = _require_non_empty("symbol", symbol)
         return f"{v}:perp:{s}"
     raise ValueError(
@@ -372,7 +424,7 @@ def _resolve_legs_params(
             )
         return {"keys": joined}
     if base is not None:
-        return {"base": _require_non_empty("base", base)}
+        return {"base": _require_non_empty("base", base).upper()}
     raise ValueError("Either 'base' or 'keys' must be provided")
 
 
@@ -477,9 +529,9 @@ class CountroomClient(_BaseCountroomClient):
         return self._get(
             "/api/v1/rows",
             {
-                "base": base,
-                "venue": venue,
-                "market": market,
+                "base": _opt_upper(base),
+                "venue": _opt_lower(venue),
+                "market": _opt_rows_market(market),
                 "unusual": unusual,
                 "limit": limit,
             },
@@ -503,21 +555,21 @@ class CountroomClient(_BaseCountroomClient):
         """GET `/api/v1/opportunities?base=` — all live Opportunity rows for one canonical base (ETag)."""
         return self._get(
             "/api/v1/opportunities",
-            {"base": _require_non_empty("base", base)},
+            {"base": _require_non_empty("base", base).upper()},
         )
 
     # ── Funding & Borrow ──────────────────────────────────────────────────────
 
     def get_funding(
         self,
-        base: str | None = None,
+        base: str | Sequence[str] | None = None,
         spot: str | None = None,
         since: int | None = None,
     ) -> dict[str, Any]:
         """GET `/api/v1/funding` — predicted funding rates, OI, borrow & spot carry legs (ETag)."""
         return self._get(
             "/api/v1/funding",
-            {"base": base, "spot": spot, "since": since},
+            {"base": _join_upper_csv(base), "spot": _opt_lower(spot), "since": since},
         )
 
     def get_funding_stats(
@@ -536,7 +588,11 @@ class CountroomClient(_BaseCountroomClient):
         resolved_window = _resolve_funding_window(window, days)
         return self._get(
             "/api/v1/funding/stats",
-            {"window": resolved_window, "venue": venue, "base": base},
+            {
+                "window": resolved_window,
+                "venue": _opt_lower(venue),
+                "base": _opt_upper(base),
+            },
         )
 
     def get_funding_history(
@@ -572,7 +628,10 @@ class CountroomClient(_BaseCountroomClient):
         """GET `/api/v1/borrow` — live spot-margin hourly borrow rates & pool availability."""
         return self._get(
             "/api/v1/borrow",
-            {"asset": _require_non_empty("asset", asset), "venue": venue},
+            {
+                "asset": _require_non_empty("asset", asset).upper(),
+                "venue": _opt_lower(venue),
+            },
         )
 
     def get_borrow_summary(self) -> dict[str, Any]:
@@ -600,7 +659,7 @@ class CountroomClient(_BaseCountroomClient):
         return self._get(
             "/api/v1/quotes",
             {
-                "bases": _join_csv(bases),
+                "bases": _join_upper_csv(bases),
                 "all": "1" if all_markets else None,
             },
         )
@@ -630,21 +689,24 @@ class CountroomClient(_BaseCountroomClient):
             "/api/v1/instruments/search",
             {
                 "q": _require_non_empty("q", q),
-                "venue": venue,
-                "market": market,
+                "venue": _opt_lower(venue),
+                "market": _opt_lower(market),
                 "limit": limit,
             },
         )
 
     def get_assets(self, base: str | Sequence[str] | None = None) -> dict[str, Any]:
         """GET `/api/v1/assets` — asset market caps, names, chains & identity metadata (ETag / 304)."""
-        return self._get("/api/v1/assets", {"base": _join_csv(base)})
+        return self._get("/api/v1/assets", {"base": _join_upper_csv(base)})
 
     # ── Networks & Risk ───────────────────────────────────────────────────────
 
     def get_networks(self, asset: str) -> dict[str, Any]:
         """GET `/api/v1/networks` — per-venue deposit/withdrawal chains, fees & contract addresses."""
-        return self._get("/api/v1/networks", {"asset": _require_non_empty("asset", asset)})
+        return self._get(
+            "/api/v1/networks",
+            {"asset": _require_non_empty("asset", asset).upper()},
+        )
 
     def get_networks_summary(self) -> dict[str, Any]:
         """GET `/api/v1/networks/summary` — compact transfer network coverage summary."""
@@ -659,7 +721,11 @@ class CountroomClient(_BaseCountroomClient):
         """GET `/api/v1/depegs` — live stablecoin and pegged-asset depeg tracker."""
         return self._get(
             "/api/v1/depegs",
-            {"kind": kind, "place": place, "asset": asset},
+            {
+                "kind": _opt_lower(kind),
+                "place": _opt_str(place),
+                "asset": _opt_str(asset),
+            },
         )
 
     def get_sessions(self) -> dict[str, Any]:
@@ -670,19 +736,23 @@ class CountroomClient(_BaseCountroomClient):
         """GET `/api/v1/index` — perpetual index price constituent exchanges and weights for an asset."""
         return self._get(
             "/api/v1/index",
-            {"asset": _require_non_empty("asset", asset)},
+            {"asset": _require_non_empty("asset", asset).upper()},
         )
 
     def get_index_perps(self, base: str | None = None) -> dict[str, Any]:
         """GET `/api/v1/index/perps` — all perpetuals with tracked index compositions across venues."""
+        norm_base = _opt_upper(base)
         return self._get(
             "/api/v1/index/perps",
-            {"base": base} if base is not None else None,
+            {"base": norm_base} if norm_base is not None else None,
         )
 
     def get_dex(self, asset: str) -> dict[str, Any]:
         """GET `/api/v1/dex` — DEX aggregator / pool token quotes and liquidity for an asset."""
-        return self._get("/api/v1/dex", {"asset": _require_non_empty("asset", asset)})
+        return self._get(
+            "/api/v1/dex",
+            {"asset": _require_non_empty("asset", asset).upper()},
+        )
 
     # ── History ───────────────────────────────────────────────────────────────
 
@@ -719,8 +789,8 @@ class CountroomClient(_BaseCountroomClient):
         return self._get(
             "/api/v1/chart/asset",
             {
-                "base": _require_non_empty("base", base),
-                "window": window,
+                "base": _require_non_empty("base", base).upper(),
+                "window": _opt_lower(window),
             },
         )
 
@@ -828,9 +898,9 @@ class AsyncCountroomClient(_BaseCountroomClient):
         return await self._get(
             "/api/v1/rows",
             {
-                "base": base,
-                "venue": venue,
-                "market": market,
+                "base": _opt_upper(base),
+                "venue": _opt_lower(venue),
+                "market": _opt_rows_market(market),
                 "unusual": unusual,
                 "limit": limit,
             },
@@ -854,21 +924,21 @@ class AsyncCountroomClient(_BaseCountroomClient):
         """GET `/api/v1/opportunities?base=` — all live Opportunity rows for one canonical base (ETag)."""
         return await self._get(
             "/api/v1/opportunities",
-            {"base": _require_non_empty("base", base)},
+            {"base": _require_non_empty("base", base).upper()},
         )
 
     # ── Funding & Borrow ──────────────────────────────────────────────────────
 
     async def get_funding(
         self,
-        base: str | None = None,
+        base: str | Sequence[str] | None = None,
         spot: str | None = None,
         since: int | None = None,
     ) -> dict[str, Any]:
         """GET `/api/v1/funding` — predicted funding rates, OI, borrow & spot carry legs (ETag)."""
         return await self._get(
             "/api/v1/funding",
-            {"base": base, "spot": spot, "since": since},
+            {"base": _join_upper_csv(base), "spot": _opt_lower(spot), "since": since},
         )
 
     async def get_funding_stats(
@@ -887,7 +957,11 @@ class AsyncCountroomClient(_BaseCountroomClient):
         resolved_window = _resolve_funding_window(window, days)
         return await self._get(
             "/api/v1/funding/stats",
-            {"window": resolved_window, "venue": venue, "base": base},
+            {
+                "window": resolved_window,
+                "venue": _opt_lower(venue),
+                "base": _opt_upper(base),
+            },
         )
 
     async def get_funding_history(
@@ -923,7 +997,10 @@ class AsyncCountroomClient(_BaseCountroomClient):
         """GET `/api/v1/borrow` — live spot-margin hourly borrow rates & pool availability."""
         return await self._get(
             "/api/v1/borrow",
-            {"asset": _require_non_empty("asset", asset), "venue": venue},
+            {
+                "asset": _require_non_empty("asset", asset).upper(),
+                "venue": _opt_lower(venue),
+            },
         )
 
     async def get_borrow_summary(self) -> dict[str, Any]:
@@ -951,7 +1028,7 @@ class AsyncCountroomClient(_BaseCountroomClient):
         return await self._get(
             "/api/v1/quotes",
             {
-                "bases": _join_csv(bases),
+                "bases": _join_upper_csv(bases),
                 "all": "1" if all_markets else None,
             },
         )
@@ -981,15 +1058,15 @@ class AsyncCountroomClient(_BaseCountroomClient):
             "/api/v1/instruments/search",
             {
                 "q": _require_non_empty("q", q),
-                "venue": venue,
-                "market": market,
+                "venue": _opt_lower(venue),
+                "market": _opt_lower(market),
                 "limit": limit,
             },
         )
 
     async def get_assets(self, base: str | Sequence[str] | None = None) -> dict[str, Any]:
         """GET `/api/v1/assets` — asset market caps, names, chains & identity metadata (ETag / 304)."""
-        return await self._get("/api/v1/assets", {"base": _join_csv(base)})
+        return await self._get("/api/v1/assets", {"base": _join_upper_csv(base)})
 
     # ── Networks & Risk ───────────────────────────────────────────────────────
 
@@ -997,7 +1074,7 @@ class AsyncCountroomClient(_BaseCountroomClient):
         """GET `/api/v1/networks` — per-venue deposit/withdrawal chains, fees & contract addresses."""
         return await self._get(
             "/api/v1/networks",
-            {"asset": _require_non_empty("asset", asset)},
+            {"asset": _require_non_empty("asset", asset).upper()},
         )
 
     async def get_networks_summary(self) -> dict[str, Any]:
@@ -1013,7 +1090,11 @@ class AsyncCountroomClient(_BaseCountroomClient):
         """GET `/api/v1/depegs` — live stablecoin and pegged-asset depeg tracker."""
         return await self._get(
             "/api/v1/depegs",
-            {"kind": kind, "place": place, "asset": asset},
+            {
+                "kind": _opt_lower(kind),
+                "place": _opt_str(place),
+                "asset": _opt_str(asset),
+            },
         )
 
     async def get_sessions(self) -> dict[str, Any]:
@@ -1024,21 +1105,22 @@ class AsyncCountroomClient(_BaseCountroomClient):
         """GET `/api/v1/index` — perpetual index price constituent exchanges and weights for an asset."""
         return await self._get(
             "/api/v1/index",
-            {"asset": _require_non_empty("asset", asset)},
+            {"asset": _require_non_empty("asset", asset).upper()},
         )
 
     async def get_index_perps(self, base: str | None = None) -> dict[str, Any]:
         """GET `/api/v1/index/perps` — all perpetuals with tracked index compositions across venues."""
+        norm_base = _opt_upper(base)
         return await self._get(
             "/api/v1/index/perps",
-            {"base": base} if base is not None else None,
+            {"base": norm_base} if norm_base is not None else None,
         )
 
     async def get_dex(self, asset: str) -> dict[str, Any]:
         """GET `/api/v1/dex` — DEX aggregator / pool token quotes and liquidity for an asset."""
         return await self._get(
             "/api/v1/dex",
-            {"asset": _require_non_empty("asset", asset)},
+            {"asset": _require_non_empty("asset", asset).upper()},
         )
 
     # ── History ───────────────────────────────────────────────────────────────
@@ -1076,7 +1158,7 @@ class AsyncCountroomClient(_BaseCountroomClient):
         return await self._get(
             "/api/v1/chart/asset",
             {
-                "base": _require_non_empty("base", base),
-                "window": window,
+                "base": _require_non_empty("base", base).upper(),
+                "window": _opt_lower(window),
             },
         )

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pathlib
 import py_compile
-from typing import Any
+from typing import Any, get_args
 
 import httpx
 import pytest
@@ -17,6 +17,7 @@ from countroom import (
     CountroomQuotaError,
     CountroomRateLimitError,
     CountroomScopeError,
+    OpportunityKind,
 )
 
 
@@ -628,3 +629,183 @@ def test_examples_compile_cleanly_and_funding_delta_merges_without_clobbering() 
         "rate": 0.0003,
         "spotList": 2,
     }
+
+
+def test_opportunity_kind_includes_cfd() -> None:
+    assert set(get_args(OpportunityKind)) == {
+        "spot-spot",
+        "spot-perp",
+        "perp-spot",
+        "perp-perp",
+        "spot-margin",
+        "perp-margin",
+        "cfd",
+    }
+
+
+CASE_NORMALIZATION_CASES: list[tuple[str, tuple[Any, ...], dict[str, Any], str, dict[str, str]]] = [
+    (
+        "get_rows",
+        (),
+        {"base": " btc ", "venue": " Binance ", "market": "Binance:Spot:BTCUSDT", "limit": 50},
+        "/api/v1/rows",
+        {"base": "BTC", "venue": "binance", "market": "binance:spot:BTCUSDT", "limit": "50"},
+    ),
+    (
+        "get_opportunities",
+        (" eth ",),
+        {},
+        "/api/v1/opportunities",
+        {"base": "ETH"},
+    ),
+    (
+        "get_funding",
+        (),
+        {"base": " btc, eth ", "spot": "SHARED"},
+        "/api/v1/funding",
+        {"base": "BTC,ETH", "spot": "shared"},
+    ),
+    (
+        "get_funding",
+        (),
+        {"base": ["sol", " arb "]},
+        "/api/v1/funding",
+        {"base": "SOL,ARB"},
+    ),
+    (
+        "get_quotes",
+        (),
+        {"bases": [" btc ", "eth, sol"]},
+        "/api/v1/quotes",
+        {"bases": "BTC,ETH,SOL"},
+    ),
+    (
+        "get_funding_stats",
+        (),
+        {"window": "7D", "venue": " ByBit ", "base": " sol "},
+        "/api/v1/funding/stats",
+        {"window": "7d", "venue": "bybit", "base": "SOL"},
+    ),
+    (
+        "get_funding_history",
+        (),
+        {"venue": " Binance ", "symbol": "BTCUSDT", "from_ts": 1700000000},
+        "/api/v1/funding/history",
+        {"key": "binance:perp:BTCUSDT", "from": "1700000000"},
+    ),
+    (
+        "get_borrow",
+        (" eth ",),
+        {"venue": " OKX "},
+        "/api/v1/borrow",
+        {"asset": "ETH", "venue": "okx"},
+    ),
+    (
+        "get_legs",
+        (" sol ",),
+        {},
+        "/api/v1/legs",
+        {"base": "SOL"},
+    ),
+    (
+        "get_assets",
+        (),
+        {"base": " btc, sol "},
+        "/api/v1/assets",
+        {"base": "BTC,SOL"},
+    ),
+    (
+        "get_networks",
+        (" usdt ",),
+        {},
+        "/api/v1/networks",
+        {"asset": "USDT"},
+    ),
+    (
+        "get_index",
+        (" btc ",),
+        {},
+        "/api/v1/index",
+        {"asset": "BTC"},
+    ),
+    (
+        "get_index_perps",
+        (),
+        {"base": " btc "},
+        "/api/v1/index/perps",
+        {"base": "BTC"},
+    ),
+    (
+        "get_dex",
+        (" pepe ",),
+        {},
+        "/api/v1/dex",
+        {"asset": "PEPE"},
+    ),
+    (
+        "get_asset_chart",
+        (" btc ",),
+        {"window": "30D"},
+        "/api/v1/chart/asset",
+        {"base": "BTC", "window": "30d"},
+    ),
+    (
+        "search_instruments",
+        (" pepe ",),
+        {"venue": " XT ", "market": " PERP ", "limit": 100},
+        "/api/v1/instruments/search",
+        {"q": "pepe", "venue": "xt", "market": "perp", "limit": "100"},
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "method_name,args,kwargs,expected_path,expected_params",
+    CASE_NORMALIZATION_CASES,
+)
+def test_sync_case_normalization(
+    method_name: str,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    expected_path: str,
+    expected_params: dict[str, str],
+) -> None:
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return _json_response({"ok": True})
+
+    with CountroomClient(api_key="cr_live_test", transport=httpx.MockTransport(handler)) as client:
+        getattr(client, method_name)(*args, **kwargs)
+
+    assert len(captured) == 1
+    assert captured[0].url.path == expected_path
+    assert dict(captured[0].url.params) == expected_params
+
+
+@pytest.mark.parametrize(
+    "method_name,args,kwargs,expected_path,expected_params",
+    CASE_NORMALIZATION_CASES,
+)
+async def test_async_case_normalization(
+    method_name: str,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    expected_path: str,
+    expected_params: dict[str, str],
+) -> None:
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return _json_response({"ok": True})
+
+    async with AsyncCountroomClient(
+        api_key="cr_live_test", transport=httpx.MockTransport(handler)
+    ) as client:
+        await getattr(client, method_name)(*args, **kwargs)
+
+    assert len(captured) == 1
+    assert captured[0].url.path == expected_path
+    assert dict(captured[0].url.params) == expected_params

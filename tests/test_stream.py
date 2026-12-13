@@ -135,9 +135,9 @@ class TestCountroomStreamAuthAndView:
         stream = CountroomStream(
             api_key=secret,
             limit=2500,  # must clamp to 500
-            bases=[f"COIN{i}" for i in range(30)],  # must clamp to 20
+            bases=[f"coin{i}" for i in range(30)],  # must uppercase & clamp to 20
             keep=[f"ID{i}" for i in range(25)],  # must clamp to 20
-            prefetch=50,  # must clamp to 20
+            prefetch=[f"  pf{i} " for i in range(30)],  # must uppercase, trim & clamp to 20
             filters={"assetClasses": ["crypto"]},
             sort={"key": "net", "dir": "desc"},
             reconnect=False,
@@ -163,15 +163,76 @@ class TestCountroomStreamAuthAndView:
         assert sent_view["type"] == "view"
         assert sent_view["id"] == 1
         assert sent_view["limit"] == 500
-        assert len(sent_view["bases"]) == 20
+        assert sent_view["bases"] == [f"COIN{i}" for i in range(20)]
         assert len(sent_view["keep"]) == 20
-        assert sent_view["prefetch"] == 20
+        assert sent_view["prefetch"] == [f"PF{i}" for i in range(20)]
         assert sent_view["filters"] == {"assetClasses": ["crypto"]}
         assert sent_view["sort"] == {"key": "net", "dir": "desc"}
 
         assert len(events) == 1
         assert events[0].kind == "snapshot"
         assert events[0].seq == 10
+
+    @pytest.mark.parametrize(
+        "bad_prefetch",
+        [
+            20,
+            0,
+            1.5,
+            True,
+            False,
+            "BTC",
+            b"BTC",
+            {"BTC": 1},
+            ["BTC", 123],
+        ],
+    )
+    async def test_invalid_prefetch_types_raise_type_error(self, bad_prefetch: Any) -> None:
+        with pytest.raises(TypeError, match="prefetch must be a sequence of asset ticker strings"):
+            CountroomStream(api_key="cr_live_test", prefetch=bad_prefetch)  # type: ignore[arg-type]
+
+        with pytest.raises(TypeError, match="prefetch must be a sequence of asset ticker strings"):
+            CountroomStream(api_key="cr_live_test", view={"prefetch": bad_prefetch})
+
+        stream = CountroomStream(api_key="cr_live_test")
+        with pytest.raises(TypeError, match="prefetch must be a sequence of asset ticker strings"):
+            await stream.update_view(prefetch=bad_prefetch)  # type: ignore[arg-type]
+
+    async def test_empty_prefetch_is_omitted_and_update_view_normalizes_or_clears(self) -> None:
+        ws = FakeWebSocket(
+            [
+                {"type": "ack", "id": 1},
+                {"type": "snapshot", "seq": 1, "ts": 1000, "total": 1, "matching": 1, "rows": [_row("r1")]},
+                {"type": "ack", "id": 2},
+                {"type": "snapshot", "seq": 2, "ts": 1500, "total": 1, "matching": 1, "rows": [_row("r1")]},
+                {"type": "ack", "id": 3},
+                {"type": "snapshot", "seq": 3, "ts": 2000, "total": 1, "matching": 1, "rows": [_row("r1")]},
+            ]
+        )
+        connector = FakeConnector([ws])
+        stream = CountroomStream(
+            api_key="cr_live_test",
+            group=True,
+            prefetch=["   ", ""],
+            reconnect=False,
+            connector=connector,
+        )
+
+        seen = 0
+        async with stream:
+            async for _ in stream:
+                seen += 1
+                if seen == 1:
+                    await stream.update_view(prefetch=(" btc ", "eth", "  ", "sol"))
+                elif seen == 2:
+                    await stream.update_view(prefetch=[])
+                elif seen == 3:
+                    break
+
+        assert len(ws.sent) == 3
+        assert "prefetch" not in ws.sent[0]
+        assert ws.sent[1]["prefetch"] == ["BTC", "ETH", "SOL"]
+        assert "prefetch" not in ws.sent[2]
 
 
 class TestCountroomStreamProtocol:

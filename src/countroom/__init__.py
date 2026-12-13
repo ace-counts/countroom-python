@@ -1,6 +1,6 @@
 """Official Python SDK for the Countroom Market Data & Arbitrage API."""
 
-from .client import AsyncCountroomClient, CountroomClient
+from .client import AsyncCountroomClient, CountroomClient, OpportunityKind
 from .exceptions import (
     CountroomAuthError,
     CountroomError,
@@ -12,7 +12,7 @@ from .exceptions import (
 from .stream import CountroomStream, StreamEvent
 from .utils import BLOCKING_FLAGS, is_clean_opportunity, parse_decimal
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 __all__ = [
     "__version__",
@@ -26,6 +26,7 @@ __all__ = [
     "CountroomScopeError",
     "CountroomStream",
     "CountroomStreamFatalError",
+    "OpportunityKind",
     "StreamEvent",
     "is_clean_opportunity",
     "parse_decimal",
